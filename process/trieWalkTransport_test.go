@@ -70,6 +70,13 @@ func TestTrieWalkTransportDoesNotFollowPostRedirects(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, 200, code)
 			require.EqualValues(t, 1, targets.Load())
+
+			var response data.GenericAPIResponse
+			code, err = proc.CallPostRestEndPoint(server.URL, "/page", struct{}{}, &response)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, code)
+			require.Equal(t, data.ReturnCodeSuccess, response.Code)
+			require.EqualValues(t, 2, targets.Load())
 		})
 	}
 }

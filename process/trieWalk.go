@@ -116,8 +116,9 @@ func fetchPage(ctx context.Context, proc Processor, req trieWalkRequest) (*data.
 			allBusy = allBusy && status == http.StatusTooManyRequests && callErr == nil
 			if callErr != nil {
 				lastMessage = callErr.Error()
-				if req.legacyUpstream && !req.retryOnNodeError && (status == 200 || status == 400 || status == 500) {
-					return nil, &data.ObserverAPIError{StatusCode: 500, Message: lastMessage}
+				if req.legacyUpstream && !req.retryOnNodeError &&
+					(status == http.StatusOK || status == http.StatusBadRequest || status == http.StatusInternalServerError) {
+					return nil, &data.ObserverAPIError{StatusCode: http.StatusInternalServerError, Message: lastMessage}
 				}
 				continue
 			}
@@ -128,7 +129,7 @@ func fetchPage(ctx context.Context, proc Processor, req trieWalkRequest) (*data.
 				if decodeErr == nil && envelope.Error == "" && json.Unmarshal(envelope.Data, &fields) == nil && fields != nil {
 					checkpoint := bytes.TrimSpace(fields[common.UrlParameterIteratorState])
 					if len(checkpoint) > 0 && !bytes.Equal(checkpoint, []byte("null")) && !req.page.Paginated {
-						return nil, &data.ObserverAPIError{StatusCode: 500, Message: ErrTrieCollectionLimit.Error()}
+						return nil, &data.ObserverAPIError{StatusCode: http.StatusInternalServerError, Message: ErrTrieCollectionLimit.Error()}
 					}
 					return &data.GenericAPIResponse{Data: envelope.Data, Error: envelope.Error, Code: envelope.Code}, nil
 				}
@@ -137,7 +138,7 @@ func fetchPage(ctx context.Context, proc Processor, req trieWalkRequest) (*data.
 					lastMessage = envelope.Error
 				}
 				if req.legacyUpstream && !req.retryOnNodeError {
-					return nil, &data.ObserverAPIError{StatusCode: 500, Message: lastMessage}
+					return nil, &data.ObserverAPIError{StatusCode: http.StatusInternalServerError, Message: lastMessage}
 				}
 				continue
 			}
@@ -150,13 +151,13 @@ func fetchPage(ctx context.Context, proc Processor, req trieWalkRequest) (*data.
 				continue
 			}
 			if req.legacyUpstream {
-				if req.retryOnNodeError || (status != 400 && status != 500) {
+				if req.retryOnNodeError || (status != http.StatusBadRequest && status != http.StatusInternalServerError) {
 					continue
 				}
 			} else if retryableTrieWalkStatus(status) {
 				continue
 			}
-			if status < 400 {
+			if status < http.StatusBadRequest {
 				status = http.StatusInternalServerError
 			}
 			return nil, &data.ObserverAPIError{StatusCode: status, Message: lastMessage}
@@ -166,20 +167,21 @@ func fetchPage(ctx context.Context, proc Processor, req trieWalkRequest) (*data.
 		return nil, ctx.Err()
 	}
 	if unavailable {
-		return nil, &data.ObserverAPIError{StatusCode: 400, Message: ErrCheckpointCannotContinue.Error()}
+		return nil, &data.ObserverAPIError{StatusCode: http.StatusBadRequest, Message: ErrCheckpointCannotContinue.Error()}
 	}
 	if attempts > 0 && allBusy && !lookupFailed {
-		return nil, &data.ObserverAPIError{StatusCode: 429, Message: http.StatusText(429)}
+		return nil, &data.ObserverAPIError{StatusCode: http.StatusTooManyRequests, Message: http.StatusText(http.StatusTooManyRequests)}
 	}
 	return nil, WrapObserversError(lastMessage)
 }
 
 func retryableTrieWalkStatus(status int) bool {
-	if status >= 300 && status < 400 {
+	if status >= http.StatusMultipleChoices && status < http.StatusBadRequest {
 		return true
 	}
 	switch status {
-	case 408, 404, 405, 429, 503:
+	case http.StatusRequestTimeout, http.StatusNotFound, http.StatusMethodNotAllowed,
+		http.StatusTooManyRequests, http.StatusServiceUnavailable:
 		return true
 	default:
 		return false
