@@ -198,33 +198,12 @@ func (bp *BaseProcessor) CallGetRestEndPoint(
 	value interface{},
 ) (int, error) {
 
-	req, err := http.NewRequest("GET", address+path, nil)
+	resp, status, err := bp.doObserverRequest(context.Background(), http.MethodGet, address, path, nil, false)
 	if err != nil {
-		return http.StatusInternalServerError, err
+		return status, err
 	}
 
-	userAgent := "Multiversx Proxy / 1.0.0 <Requesting data from nodes>"
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", userAgent)
-
-	resp, err := bp.httpClient.Do(req)
-	if err != nil {
-		bp.triggerNodesSyncCheck(address)
-		if isTimeoutError(err) {
-			return http.StatusRequestTimeout, err
-		}
-
-		return http.StatusNotFound, err
-	}
-
-	defer func() {
-		errNotCritical := resp.Body.Close()
-		if errNotCritical != nil {
-			log.Warn("base process GET: close body", "error", errNotCritical.Error())
-		}
-	}()
-
-	responseBodyBytes, err := io.ReadAll(resp.Body)
+	responseBodyBytes, err := readObserverResponseBody(resp, http.MethodGet)
 	if err != nil {
 		return http.StatusInternalServerError, err
 	}
@@ -256,34 +235,12 @@ func (bp *BaseProcessor) CallPostRestEndPoint(
 		return http.StatusInternalServerError, err
 	}
 
-	req, err := http.NewRequest("POST", address+path, bytes.NewReader(buff))
+	resp, status, err := bp.doObserverRequest(context.Background(), http.MethodPost, address, path, buff, false)
 	if err != nil {
-		return http.StatusInternalServerError, err
+		return status, err
 	}
 
-	userAgent := "Multiversx Proxy / 1.0.0 <Posting to nodes>"
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", userAgent)
-
-	resp, err := bp.httpClient.Do(req)
-	if err != nil {
-		bp.triggerNodesSyncCheck(address)
-		if isTimeoutError(err) {
-			return http.StatusRequestTimeout, err
-		}
-
-		return http.StatusNotFound, err
-	}
-
-	defer func() {
-		errNotCritical := resp.Body.Close()
-		if errNotCritical != nil {
-			log.Warn("base process POST: close body", "error", errNotCritical.Error())
-		}
-	}()
-
-	responseBodyBytes, err := io.ReadAll(resp.Body)
+	responseBodyBytes, err := readObserverResponseBody(resp, http.MethodPost)
 	if err != nil {
 		return http.StatusInternalServerError, err
 	}
@@ -301,6 +258,80 @@ func (bp *BaseProcessor) CallPostRestEndPoint(
 	}
 
 	return responseStatusCode, errors.New(genericApiResponse.Error)
+}
+
+// CallTrieWalkEndpoint preserves the status and body, including error envelopes.
+func (bp *BaseProcessor) CallTrieWalkEndpoint(ctx context.Context, method, address, path string, body []byte) (int, []byte, error) {
+	// Keep redirects disabled for paginated POSTs so a checkpoint cannot be replayed as a GET.
+	resp, status, err := bp.doObserverRequest(ctx, method, address, path, body, method == http.MethodPost)
+	if err != nil {
+		return status, nil, err
+	}
+
+	raw, err := readObserverResponseBody(resp, method)
+	if ctx.Err() != nil {
+		return status, nil, ctx.Err()
+	}
+	return status, raw, err
+}
+
+func (bp *BaseProcessor) doObserverRequest(
+	ctx context.Context,
+	method, address, path string,
+	body []byte,
+	disableRedirects bool,
+) (*http.Response, int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+
+	var requestBody io.Reader
+	if method == http.MethodPost || len(body) > 0 {
+		requestBody = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, address+path, requestBody)
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+
+	req.Header.Set("Accept", "application/json")
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "Multiversx Proxy / 1.0.0 <Posting to nodes>")
+	} else {
+		req.Header.Set("User-Agent", "Multiversx Proxy / 1.0.0 <Requesting data from nodes>")
+	}
+
+	mutHttpClient.RLock()
+	client := *bp.httpClient
+	mutHttpClient.RUnlock()
+	if disableRedirects {
+		client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		bp.triggerNodesSyncCheck(address)
+		if isTimeoutError(err) {
+			return nil, http.StatusRequestTimeout, err
+		}
+		return nil, http.StatusNotFound, err
+	}
+
+	return resp, resp.StatusCode, nil
+}
+
+func readObserverResponseBody(resp *http.Response, method string) ([]byte, error) {
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			log.Warn("base process: close body", "method", method, "error", err.Error())
+		}
+	}()
+
+	return io.ReadAll(resp.Body)
 }
 
 func (bp *BaseProcessor) triggerNodesSyncCheck(address string) {
